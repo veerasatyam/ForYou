@@ -4,5 +4,6 @@ __pycache__/
 .venv/
 env/
 frames/
+video/
 *.log
 .DS_Store

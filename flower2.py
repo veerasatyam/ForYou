@@ -1,723 +1,1103 @@
-"""
-Pointillism Bouquet - Generative Floral Art in Pygame & NumPy
-An organic, multi-flower bouquet blooming in real-time with 3D pointillism simulation,
-flowing satin ribbon & bow, hand-tied stems, lush foliage, starry filler blossoms,
-staggered floral bloom, and atmospheric particle glow.
-"""
+from __future__ import annotations
 
-import sys
-import os
+import argparse
 import math
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import numpy as np
 import pygame
 
-# --- Canvas & Timing Configuration ---
-W, H = 720, 1280
-FPS = 60
-T_GROW = 4.4       # Time for stems and foliage to grow into position
-LOOP_AT = 0        # 0 = play continuously, or set seconds to loop (e.g. 22.0)
-BG = (4, 2, 10)    # Deep mystical twilight background
-S = W / 720.0      # Coordinate scaling factor
 
-rng = np.random.default_rng(42)
+WIDTH, HEIGHT = 1080, 1920
+VIDEO_SCALE = 4 / 3
+FPS = 30
+VIDEO_FOLDER = "video"
+LOOP_SECONDS = 11.0
+START_ANGLE = 30.0
+BACKGROUND = (5, 5, 5)
+SEED = 4
 
-# Global bouquet gathering anchors
-gx, gy = W / 2.0, H * 0.88      # Bottom base of the gathered stem handle
-tx, ty = W / 2.0, H * 0.70      # Waist / ribbon tie cinch point
+INTRO_SECONDS = 4.0
+INTRO_FLIGHT = 0.22
+INTRO_DOTS = 40000
+INTRO_DOT_SIZE = 2.6
+INTRO_TURNS = 1.3
+INTRO_GLOW = 0.14
+BLOOM_START, BLOOM_END = 0.52, 1.0
 
-def smooth(x):
-    """Hermite smoothstep interpolation [0, 1]."""
-    x = np.clip(x, 0.0, 1.0)
+LILY_RINGS = ((3, 27.0, 30.0), (6, 70.0, 0.0))
+LILY_LENGTH = 1.22
+PETAL_WIDTH = 0.33
+SEPAL_WIDTH = 0.22
+DEW_PER_PETAL = 4
+ROSE_SIZE = 0.43
+ROSE_CREAM_RATIO = 0.40
+LEAF_COUNT = 26
+BREATH = 0.05
+
+BUTTERFLY = True
+BUTTERFLY_SPAN = 1.35
+BUTTERFLY_FLAPS = 30
+
+CLOSEUP_LILY = 1
+CLOSEUP_ZOOM = 2.3
+CLOSEUP_TIMES = (0.16, 0.42, 0.62, 0.88)
+CLOSEUP_SLOWDOWN = 0.62
+
+CAMERA_TILT = 30.0
+CAMERA_DISTANCE = 17.0
+VIEW_WIDTH = 6.7
+CENTER_HEIGHT = 1.05
+
+CHAR_SIZE = 10
+LINE_HEIGHT = 0.95
+BOLD = True
+CELL_FILL = 0.56
+BRIGHTNESS = 1.22
+OUTLINE = 0.55
+PREVIEW_DETAIL = 0.45
+
+LILY_WHITE, LILY_PINK, LILY_DEEP = (255, 242, 248), (250, 98, 168), (214, 14, 100)
+LILY_SPOT, LILY_THROAT = (122, 0, 44), (190, 216, 84)
+PETAL_SHADOW = (236, 128, 184)
+FILAMENT_COLOR, ANTHER_COLOR, STIGMA_COLOR = (224, 226, 172), (164, 60, 16), (150, 70, 110)
+ROSE_PINK, ROSE_PINK_DARK = (244, 150, 150), (128, 34, 52)
+ROSE_CREAM, ROSE_CREAM_DARK = (250, 230, 188), (146, 98, 56)
+LEAF_LIGHT, LEAF_DARK = (104, 158, 74), (16, 46, 26)
+PAPER_LIGHT, PAPER_DARK = (246, 164, 184), (150, 62, 92)
+RIBBON_LIGHT, RIBBON_DARK = (255, 236, 226), (176, 120, 124)
+MORPHO_LIGHT, MORPHO_BLUE, MORPHO_EDGE = (120, 222, 255), (26, 120, 246), (22, 34, 84)
+DUST_COLOR = (150, 226, 255)
+
+USERNAME = "halilcolak.dev"
+HUD_SIZE = 25
+HUD_MARGIN = 56
+HUD_COLOR = (190, 190, 190)
+HUD_DIM = (130, 130, 130)
+FONT_NAMES = "consolas,jetbrainsmono,couriernew,dejavusansmono,menlo,monospace"
+
+
+EMPTY_M, LILY_M, STAMEN_M, ROSE_M, LEAF_M, PAPER_M, RIBBON_M, WING_M, DEW_M = range(9)
+TOKENS = (
+    (" ", " ", " "),
+    ("~;", "lily()", "bloom{}lily()"),
+    ("i;", "ij", "01"),
+    ("(;)", "rose()", "rose(){}"),
+    (";,", "leaf;", "leaf()"),
+    (":;", "wrap=", "paper[]="),
+    ("=-", "bow()", "ribbon[]"),
+    ("\\/", "fly()", "morpho{}"),
+    ("o", "o", "@"),
+)
+
+TAU = math.tau
+WORKERS = min(5, os.cpu_count() or 1)
+POINTS_PER_WORKER = 30000
+PAPER_GRAIN = 1.5
+GOLDEN = math.pi * (3.0 - math.sqrt(5.0))
+DOME_CENTER = np.array([0.0, -0.45, 0.0])
+KEY_LIGHT = np.array([-0.50, 0.68, 0.54]) / np.linalg.norm([-0.50, 0.68, 0.54])
+RIM_LIGHT = np.array([0.80, 0.35, 0.10]) / np.linalg.norm([0.80, 0.35, 0.10])
+
+
+def rgb(color) -> np.ndarray:
+    return np.array(color, dtype=np.float32)
+
+
+def normalize(v: np.ndarray) -> np.ndarray:
+    return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)
+
+
+def smoothstep(lo, hi, x):
+    x = np.clip((x - lo) / (hi - lo), 0.0, 1.0)
     return x * x * (3.0 - 2.0 * x)
 
-def lerp(a, b, t):
-    return a + (b - a) * t
 
-def midrib(L, a0, curl, K=40):
-    """Computes the 2D spinal curve (r, h) of a petal or leaf."""
-    us = np.linspace(0.0, 1.0, K + 1)
-    al = a0 + curl * (us ** 1.6)
-    ds = L / K
-    r = np.concatenate([[0.0], np.cumsum(np.sin(al[1:])) * ds])
-    h = np.concatenate([[0.0], np.cumsum(np.cos(al[1:])) * ds])
-    return us, r, h
+def mix(a, b, t):
+    return a + (b - a) * np.asarray(t)[..., None]
 
-def get_rotation_matrix(pitch, yaw, roll):
-    """Returns 3x3 rotation matrix from pitch (X), yaw (Y), roll (Z)."""
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    cy, sy = math.cos(yaw), math.sin(yaw)
-    cr, sr = math.cos(roll), math.sin(roll)
 
-    # Rz * Ry * Rx
-    return np.array([
-        [cr * cy, cr * sy * sp - sr * cp, cr * sy * cp + sr * sp],
-        [sr * cy, sr * sy * sp + cr * cp, sr * sy * cp - cr * sp],
-        [-sy,     cy * sp,                cy * cp]
-    ], dtype=float)
+def direction(polar: float, azimuth: float) -> np.ndarray:
+    return np.array([math.sin(polar) * math.sin(azimuth), math.cos(polar), math.sin(polar) * math.cos(azimuth)])
 
-# --- Flower Specifications for the Bouquet ---
-FLOWERS = [
-    {
-        "id": "center",
-        "name": "Royal Stargazer Lily",
-        "head_target": (gx + 0.0, H * 0.31),
-        "scale": 1.06 * S,
-        "t_start": 4.8,
-        "duration": 7.8,
-        "base_pitch": 0.38,
-        "base_yaw": 0.0,
-        "base_roll": 0.0,
-        "stops": [0.0, 0.28, 0.65, 1.0],
-        # Deep magenta core to pure pearl edges
-        "grad_r": [245, 255, 255, 255],
-        "grad_g": [35,  85,  160, 240],
-        "grad_b": [115, 150, 205, 250],
-        "throat_col": (230, 240, 140),
-        "spot_col": (145, 15, 75),
-        "handle_offset": 0.0,
-    },
-    {
-        "id": "mid_left",
-        "name": "Coral Sunset Lily",
-        "head_target": (gx - 150.0 * S, H * 0.39),
-        "scale": 0.95 * S,
-        "t_start": 5.4,
-        "duration": 7.6,
-        "base_pitch": 0.42,
-        "base_yaw": -0.26,
-        "base_roll": -0.32,
-        "stops": [0.0, 0.30, 0.68, 1.0],
-        # Sunset coral & warm peach
-        "grad_r": [255, 255, 255, 255],
-        "grad_g": [60,  125, 195, 245],
-        "grad_b": [30,  70,  140, 220],
-        "throat_col": (255, 235, 120),
-        "spot_col": (180, 45, 25),
-        "handle_offset": -8.0 * S,
-    },
-    {
-        "id": "mid_right",
-        "name": "Lilac Orchid Lily",
-        "head_target": (gx + 145.0 * S, H * 0.38),
-        "scale": 0.96 * S,
-        "t_start": 5.9,
-        "duration": 7.6,
-        "base_pitch": 0.44,
-        "base_yaw": 0.24,
-        "base_roll": 0.30,
-        "stops": [0.0, 0.28, 0.66, 1.0],
-        # Ethereal violet-amethyst to frosted lilac
-        "grad_r": [220, 238, 250, 255],
-        "grad_g": [40,  95,  175, 235],
-        "grad_b": [225, 248, 255, 255],
-        "throat_col": (240, 225, 150),
-        "spot_col": (120, 20, 140),
-        "handle_offset": 8.0 * S,
-    },
-    {
-        "id": "lower_left",
-        "name": "Champagne Lily",
-        "head_target": (gx - 205.0 * S, H * 0.49),
-        "scale": 0.88 * S,
-        "t_start": 6.5,
-        "duration": 7.3,
-        "base_pitch": 0.48,
-        "base_yaw": -0.38,
-        "base_roll": -0.54,
-        "stops": [0.0, 0.33, 0.70, 1.0],
-        # Golden champagne & honey buttercup
-        "grad_r": [255, 255, 255, 255],
-        "grad_g": [140, 185, 230, 255],
-        "grad_b": [40,  90,  170, 240],
-        "throat_col": (255, 220, 90),
-        "spot_col": (170, 90, 20),
-        "handle_offset": -13.0 * S,
-    },
-    {
-        "id": "lower_right",
-        "name": "Blush Rose Lily",
-        "head_target": (gx + 200.0 * S, H * 0.48),
-        "scale": 0.90 * S,
-        "t_start": 7.0,
-        "duration": 7.3,
-        "base_pitch": 0.46,
-        "base_yaw": 0.35,
-        "base_roll": 0.52,
-        "stops": [0.0, 0.30, 0.66, 1.0],
-        # Soft blush rose to deep raspberry
-        "grad_r": [255, 255, 255, 255],
-        "grad_g": [55,  115, 180, 240],
-        "grad_b": [135, 175, 215, 245],
-        "throat_col": (245, 230, 160),
-        "spot_col": (160, 25, 85),
-        "handle_offset": 13.0 * S,
-    }
-]
 
-# --- Precompute Petal Point Clouds for Each Flower ---
-NP_PETAL = 1400  # Detailed points per petal
-flower_data = []
+def flower_frame(axis: np.ndarray, spin: float) -> np.ndarray:
+    ref = np.array([0.0, 0.0, 1.0]) if abs(axis[1]) > 0.9 else np.array([0.0, 1.0, 0.0])
+    side = normalize(np.cross(ref, axis))
+    other = np.cross(side, axis)
+    c, s = math.cos(spin), math.sin(spin)
+    return np.stack([c * side + s * other, axis, c * other - s * side])
 
-for fl_idx, fl in enumerate(FLOWERS):
-    fl_petals = []
-    sc = fl["scale"]
-    for k in range(6):
-        outer = (k % 2 == 0)
-        pu = rng.random(NP_PETAL) ** 0.85
-        pv = rng.uniform(-1.0, 1.0, NP_PETAL)
-        prof = np.sin(np.pi * (pu ** 0.7)) ** 0.9
-        keep = np.abs(pv) <= 1.0
 
-        stops = np.array(fl["stops"])
-        base = np.stack([
-            np.interp(pu, stops, fl["grad_r"]),
-            np.interp(pu, stops, fl["grad_g"]),
-            np.interp(pu, stops, fl["grad_b"]),
-        ], axis=1)
+def bezier(points, n: int) -> np.ndarray:
+    p = np.asarray(points, float)
+    t = np.linspace(0, 1, n)[:, None]
+    return ((1 - t) ** 3 * p[0] + 3 * t * (1 - t) ** 2 * p[1]
+            + 3 * t ** 2 * (1 - t) * p[2] + t ** 3 * p[3])
 
-        # Flower throat stripe
-        mid = (np.abs(pv) < 0.07) & (pu < 0.55)
-        base[mid] = fl["throat_col"]
 
-        # Freckle spots
-        spot = (rng.random(NP_PETAL) < 0.12) & (pu < 0.58) & (np.abs(pv) < 0.72) & ~mid
-        base[spot] = fl["spot_col"]
+def resample(path: np.ndarray, n: int) -> np.ndarray:
+    old = np.linspace(0, 1, len(path))
+    return np.stack([np.interp(np.linspace(0, 1, n), old, path[:, k]) for k in range(3)], axis=1)
 
-        # Petal edge illumination
-        edge = np.abs(pv) > 0.88
-        base[edge] *= 1.08
-        base *= (0.84 + 0.32 * rng.random((NP_PETAL, 1)))
 
-        fl_petals.append({
-            "phi": math.radians(k * 60.0 + 8.0 + fl_idx * 6.0),
-            "L": (300.0 if outer else 280.0) * sc,
-            "Wm": (66.0 if outer else 74.0) * sc,
-            "ac": 0.10 if outer else 0.05,
-            "ao": 1.06 if outer else 0.83,
-            "curl": 0.96 if outer else 0.76,
-            "pu": pu, "pv": pv, "prof": prof,
-            "base": base, "keep": keep
-        })
+def path_length(path: np.ndarray) -> float:
+    return float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
 
-    # Stamens per flower
-    fl_stam = []
-    for k in range(6):
-        fl_stam.append({
-            "phi": math.radians(k * 60.0 + 38.0 + fl_idx * 6.0),
-            "jit": rng.normal(0.0, 1.0, (40, 1)),
-            "an": rng.normal(0.0, 1.0, (30, 2))
-        })
 
-    flower_data.append({
-        "info": fl,
-        "petals": fl_petals,
-        "stam": fl_stam,
-    })
+def sheet_normals(grid: np.ndarray) -> np.ndarray:
+    return normalize(np.cross(np.gradient(grid, axis=0), np.gradient(grid, axis=1)))
 
-# --- Stems: Hand-Tied Florist Bouquet Architecture ---
-# Stems are gathered in a tight handle from gy up to ty, then gracefully arch outward to flower heads
-NS_PER_STEM = 1800
-stems_data = []
 
-for fl_idx, fl in enumerate(FLOWERS):
-    s_vals = rng.random(NS_PER_STEM)
-    # Tapering from stem base to receptacle
-    th = (4.0 * S) * (1.0 - 0.40 * s_vals)
-    radial_jit = rng.normal(0.0, 1.0, NS_PER_STEM) * th
+def spread_order(rows: int, cols: int) -> np.ndarray:
+    return (np.arange(rows)[:, None] * 0.7548776662 + np.arange(cols)[None] * 0.5698402910) % 1.0
 
-    # Woody emerald to fresh spring jade
-    col = np.stack([
-        lerp(35, 115, s_vals),
-        lerp(140, 210, s_vals),
-        lerp(80, 125, s_vals)
-    ], axis=1)
-    col *= (0.82 + 0.36 * rng.random((NS_PER_STEM, 1)))
 
-    stems_data.append({
-        "fl_idx": fl_idx,
-        "s": s_vals,
-        "jit": radial_jit,
-        "col": col,
-        "handle_off": fl["handle_offset"]
-    })
+class Points:
+    def __init__(self):
+        self.parts: list[tuple[np.ndarray, ...]] = []
+        self.done: list[tuple[np.ndarray, ...]] = []
+        self.chunks: list[tuple] = []
+        self.raw: list[np.ndarray] = []
+        self.total = 0
 
-def eval_stem_spline(fl_idx, s, t):
-    """
-    Evaluates 2D stem position along hand-tied bouquet curve:
-    Gathered handle: (gx + handle_off, gy) -> (tx + handle_off*0.7, ty)
-    Upper arch: expands smoothly into a fan curve to (hx, hy)
-    """
-    fl = FLOWERS[fl_idx]
-    hx, hy = fl["head_target"]
+    def add(self, pos, nrm, color, material, order=None):
+        pos = np.asarray(pos, np.float32)
+        if order is None:
+            order = spread_order(*pos.shape[:2]) if pos.ndim == 3 else np.arange(len(pos)) * 0.6180339887 % 1.0
+        pos = pos.reshape(-1, 3)
+        nrm = np.asarray(nrm, np.float32).reshape(-1, 3)
+        color = np.broadcast_to(np.asarray(color, np.float32).reshape(-1, 3), pos.shape)
+        self.parts.append((pos, nrm, color, np.full(len(pos), material, np.int8), order.ravel()))
 
-    # Natural breeze sway
-    sway = (6.0 * S) * math.sin(0.85 * t + fl_idx * 0.9) * (s ** 2)
+    def close(self, axis=(0.0, 0.0, 0.0), hidden: float = -1.0) -> None:
+        self.raw = [part[0] for part in self.parts]
+        pos, nrm, color, material, order = (np.concatenate(c) for c in zip(*self.parts))
+        self.parts = []
+        rank = np.argsort(order, kind="stable")
+        center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
+        radius = float(np.linalg.norm(pos - center, axis=1).max())
+        self.done.append((pos[rank], nrm[rank], color[rank], material[rank]))
+        self.chunks.append((self.total, len(pos), center, radius, axis, hidden))
+        self.total += len(pos)
 
-    # 4-point cubic spline
-    # P0: Base of handle
-    p0x = gx + fl["handle_offset"]
-    p0y = gy
-    # P1: Inside the ribbon cinch
-    p1x = tx + fl["handle_offset"] * 0.45
-    p1y = ty + 10.0 * S
-    # P2: Upper fan curve inflection
-    arch_out = (hx - tx) * 0.65
-    p2x = tx + arch_out + sway * 0.5
-    p2y = ty - (ty - hy) * 0.45
-    # P3: Receptacle head
-    p3x = hx + sway
-    p3y = hy
+    def build(self):
+        return (*(np.concatenate(c) for c in zip(*self.done)), self.chunks)
 
-    u = 1.0 - s
-    bx = (u**3) * p0x + 3 * (u**2) * s * p1x + 3 * u * (s**2) * p2x + (s**3) * p3x
-    by = (u**3) * p0y + 3 * (u**2) * s * p1y + 3 * u * (s**2) * p2y + (s**3) * p3y
-    return bx, by
 
-# --- Foliage & Leaves ---
-LEAF_COUNT = 22
-leaves_data = []
-for i in range(LEAF_COUNT):
-    fl_idx = i % len(FLOWERS)
-    s0 = float(rng.uniform(0.24, 0.72))
-    side = -1 if (i % 2 == 0) else 1
-    L = float(rng.uniform(130.0, 210.0)) * S
-    n_pts = 600
-    u = rng.random(n_pts) ** 0.88
-    v = rng.uniform(-1.0, 1.0, n_pts)
-    prof = np.sin(np.pi * (u ** 0.78)) ** 0.85
+def tube(path: np.ndarray, radius, spacing: float):
+    n = max(3, int(path_length(path) / spacing))
+    center = resample(path, n)
+    profile = np.atleast_1d(radius)
+    r = np.interp(np.linspace(0, 1, n), np.linspace(0, 1, len(profile)), profile)
+    m = max(6, int(TAU * r.max() / spacing))
+    tangent = normalize(np.gradient(center, axis=0))
+    side = normalize(np.cross(tangent, [0.31, 0.22, 0.92]))
+    up = np.cross(side, tangent)
+    a = np.linspace(0, TAU, m, endpoint=False)[None, :, None]
+    nrm = side[:, None] * np.cos(a) + up[:, None] * np.sin(a)
+    return center[:, None] + nrm * r[:, None, None], nrm
 
-    col = np.stack([
-        lerp(30, 130, u),
-        lerp(145, 230, u),
-        lerp(85, 135, u)
-    ], axis=1)
-    col[np.abs(v) < 0.08] = (185, 240, 165)
-    col *= (0.8 + 0.4 * rng.random((n_pts, 1)))
 
-    leaves_data.append({
-        "fl_idx": fl_idx,
-        "s0": s0,
-        "side": side,
-        "L": L,
-        "u": u, "v": v,
-        "prof": prof,
-        "col": col,
-        "phase": rng.uniform(0.0, 6.28)
-    })
+def arrange() -> tuple[list[np.ndarray], list[np.ndarray]]:
+    rng = np.random.default_rng(SEED)
+    lilies = []
+    for count, polar, turn in LILY_RINGS:
+        for k in range(count):
+            lilies.append(direction(math.radians(polar + rng.uniform(-3, 3)),
+                                    TAU * k / count + math.radians(turn + rng.uniform(-4, 4))))
+    spots = normalize(rng.normal(0, 1, (9000, 3)))
+    spots = spots[spots[:, 1] > math.cos(math.radians(93.0))]
+    clear = (spots @ np.array(lilies).T).max(axis=1) < math.cos(0.30)
+    roses: list[np.ndarray] = []
+    for spot in spots[clear]:
+        if all(spot @ other < math.cos(0.42) for other in roses):
+            roses.append(spot)
+    return lilies, roses
 
-# --- Starry Filler Blossoms (Baby's Breath / Gypsophila) ---
-# Delicate clusters of tiny sparkling florets nestled around the bouquet
-N_FILLER_SPRIGS = 10
-filler_sprigs = []
-for i in range(N_FILLER_SPRIGS):
-    # Anchor between flowers
-    angle = -0.75 + (i / (N_FILLER_SPRIGS - 1)) * 1.5
-    dist = float(rng.uniform(160.0, 280.0)) * S
-    fx = gx + math.sin(angle) * dist
-    fy = ty - math.cos(angle) * dist * 0.95
 
-    n_florets = 26
-    fl_pts = []
-    for _ in range(n_florets):
-        ox = rng.normal(0.0, 14.0 * S)
-        oy = rng.normal(0.0, 14.0 * S)
-        # Petals of tiny blossom
-        for p_ang in np.linspace(0, 2*np.pi, 5, endpoint=False):
-            fl_pts.append((ox + math.cos(p_ang) * 4.0 * S, oy + math.sin(p_ang) * 4.0 * S))
+def visible_from_outside(pos: np.ndarray, size: float) -> np.ndarray:
+    seen = np.zeros(len(pos), bool)
+    views = [(0.0, 0.0)] + [(polar, TAU * k / 10) for polar in (0.45, 0.90, 1.35) for k in range(10)]
+    for polar, azimuth in views:
+        axis = direction(polar, azimuth)
+        frame = flower_frame(axis, 0.0)
+        x, depth, y = (pos @ frame.T).T
+        col = np.floor((x - x.min()) / size).astype(np.int64)
+        row = np.floor((y - y.min()) / size).astype(np.int64)
+        cell = row * (col.max() + 1) + col
+        top = np.full(cell.max() + 1, -np.inf)
+        np.maximum.at(top, cell, depth)
+        seen |= depth >= top[cell] - 0.04
+    return seen
 
-    filler_sprigs.append({
-        "x": fx, "y": fy,
-        "pts": np.array(fl_pts),
-        "t_start": float(rng.uniform(4.5, 6.5)),
-        "phase": rng.uniform(0, 6.28)
-    })
 
-# --- Realistic Satin Ribbon Bow & Draping Tails ---
-N_RIBBON = 5200
-rib_u = rng.random(N_RIBBON)
-rib_part = rng.choice(
-    ["knot", "loop_l", "loop_r", "tail_l", "tail_r", "band"],
-    size=N_RIBBON,
-    p=[0.14, 0.22, 0.22, 0.18, 0.18, 0.06]
-)
-rib_pts = []
+def build_rose(points: Points, axis, light, dark, spin, spacing, lily_dirs, kept: list[np.ndarray]) -> None:
+    frame = flower_frame(axis, spin)
+    origin = DOME_CENTER + axis * 1.60
+    petals = 17
+    for k in range(petals):
+        q = k / (petals - 1)
+        reach = ROSE_SIZE * (0.95 + 0.22 * q)
+        span = 1.35 - 0.50 * q
+        ns = max(6, int(0.75 * reach / spacing))
+        nu = max(6, int(2 * span * ROSE_SIZE * (0.25 + 0.75 * q) / spacing))
+        s = np.linspace(0.25, 1.0, ns)[:, None]
+        u = np.linspace(-1, 1, nu)[None]
+        lean = math.radians(3 + 62 * q ** 1.15)
+        curl = 0.55 * q * smoothstep(0.62, 1.0, s)
+        edge = 1.0 - 0.20 * np.abs(u) ** 2.6
+        radius = 0.035 + 0.11 * q + reach * s * edge * math.sin(lean) * 0.80 + 0.11 * curl
+        radius = radius + 0.03 * u * (1 - 0.4 * q)
+        height = reach * s * edge * math.cos(lean) * (1.0 - 0.12 * q) - 0.09 * curl + 0.06 * (1 - q)
+        angle = GOLDEN * k + u * span
+        local = np.stack([radius * np.cos(angle), height, radius * np.sin(angle)], axis=-1)
+        pos = origin + local @ frame
+        tone = smoothstep(0.62, 1.0, s) * (0.85 + 0.15 * q) + 0.08 * math.sin(k * 2.1)
+        color = mix(rgb(dark), rgb(light), np.clip(tone, 0, 1))
+        cover = (normalize(pos - DOME_CENTER) @ lily_dirs.T).max(axis=-1)
+        color = color * (1.0 - 0.28 * smoothstep(math.cos(0.50), math.cos(0.18), cover))[..., None]
+        color = color * (1.0 - 0.45 * smoothstep(0.70, 1.22, radius / ROSE_SIZE))[..., None]
+        keep = kept[k].reshape(pos.shape[:2]) if kept else np.ones(pos.shape[:2], bool)
+        points.add(pos[keep], sheet_normals(pos)[keep], color[keep], ROSE_M, spread_order(*pos.shape[:2])[keep])
+    points.close(axis, -0.60)
 
-for idx in range(N_RIBBON):
-    part = rib_part[idx]
-    u = rib_u[idx]
-    v = rng.uniform(-1.0, 1.0) # Width coordinate across the satin ribbon
-    w = 16.0 * S               # Luxurious wide satin ribbon
 
-    if part == "band":
-        # Tied band wrapped around the stem handle
-        theta = (u - 0.5) * math.pi * 0.92
-        rx = tx + math.sin(theta) * (26.0 * S) + v * (2.5 * S)
-        ry = ty + (u - 0.5) * (22.0 * S) + v * (2.0 * S)
-        rz = 120.0 + math.cos(theta) * 22.0
-    elif part == "knot":
-        # Rounded central tie knot
-        phi = u * 2.0 * math.pi
-        rad = (rng.random() ** 0.5) * (14.0 * S)
-        rx = tx + math.cos(phi) * rad
-        ry = ty + math.sin(phi) * (rad * 0.85)
-        rz = 220.0 + math.cos(phi) * 10.0
-    elif part == "loop_l":
-        # Full filled left satin bow loop
-        theta = u * 2.0 * math.pi
-        # Main spine of loop
-        cx = tx - 14.0 * S - (1.0 - math.cos(theta)) * (42.0 * S)
-        cy = ty - 4.0 * S + math.sin(theta) * (24.0 * S)
-        # Normal across ribbon width
-        dx = (1.0 - math.cos(theta)) * 0.4
-        dy = math.cos(theta)
-        mag = math.hypot(dx, dy) + 1e-5
-        nx, ny = -dy / mag, dx / mag
-        loop_w = w * (0.45 + 0.55 * math.sin(theta * 0.5))
-        rx = cx + nx * v * loop_w
-        ry = cy + ny * v * loop_w
-        rz = 180.0 + math.sin(theta) * 22.0
-    elif part == "loop_r":
-        # Full filled right satin bow loop
-        theta = u * 2.0 * math.pi
-        cx = tx + 14.0 * S + (1.0 - math.cos(theta)) * (42.0 * S)
-        cy = ty - 4.0 * S + math.sin(theta) * (24.0 * S)
-        dx = -(1.0 - math.cos(theta)) * 0.4
-        dy = math.cos(theta)
-        mag = math.hypot(dx, dy) + 1e-5
-        nx, ny = -dy / mag, dx / mag
-        loop_w = w * (0.45 + 0.55 * math.sin(theta * 0.5))
-        rx = cx + nx * v * loop_w
-        ry = cy + ny * v * loop_w
-        rz = 180.0 + math.sin(theta) * 22.0
-    elif part == "tail_l":
-        # Cascading flowing left satin ribbon tail
-        cx = tx - 8.0 * S - u * (42.0 * S) + math.sin(u * 4.2) * (14.0 * S)
-        cy = ty + 12.0 * S + u * (165.0 * S)
-        rx = cx + v * (w * 0.75) * (1.0 - 0.25 * u)
-        ry = cy
-        rz = 160.0 - u * 35.0
-    else:
-        # Cascading flowing right satin ribbon tail
-        cx = tx + 8.0 * S + u * (46.0 * S) - math.sin(u * 4.0) * (15.0 * S)
-        cy = ty + 12.0 * S + u * (175.0 * S)
-        rx = cx + v * (w * 0.75) * (1.0 - 0.25 * u)
-        ry = cy
-        rz = 160.0 - u * 35.0
+def rose_visibility(spacing: float) -> list[np.ndarray]:
+    sample = Points()
+    up = np.array([0.0, 1.0, 0.0])
+    build_rose(sample, up, ROSE_PINK, ROSE_PINK_DARK, 0.0, spacing, up[None], [])
+    seen = visible_from_outside(np.concatenate(sample.raw), spacing * 2.0)
+    return np.split(seen, np.cumsum([len(part) for part in sample.raw])[:-1])
 
-    # Satin champagne-pearl sheen with subtle blush tint
-    base_col = np.array([255, 235, 205], dtype=float)
-    shimmer = 0.84 + 0.30 * rng.random()
-    col = base_col * shimmer
-    rib_pts.append((rx, ry, rz, col))
 
-rib_x = np.array([p[0] for p in rib_pts])
-rib_y = np.array([p[1] for p in rib_pts])
-rib_z = np.array([p[2] for p in rib_pts])
-rib_col = np.array([p[3] for p in rib_pts])
-
-# --- Background Aura & Celestial Rings ---
-ang_ring = rng.random(1500) * 6.28
-ang_c = [rng.random(320) * 6.28 for _ in range(7)]
-
-ND = 550 # Ambient floating dust motes
-d_x = rng.random(ND) * W
-d_y = rng.random(ND) * H
-d_sp = rng.uniform(8.0, 24.0, ND) * S
-d_ph = rng.random(ND) * 6.28
-d_f = rng.uniform(1.2, 4.0, ND)
-
-# Drifting golden pollen particles
-NF = 240
-f_off = rng.random(NF)
-f_ph = rng.random(NF) * 6.28
-f_dr = rng.uniform(-170.0, 170.0, NF) * S
-f_sp = rng.uniform(0.04, 0.12, NF)
-f_fl_source = rng.integers(0, len(FLOWERS), NF)
-
-# --- Stem Base Soil Mound ---
-NG = 3400
-so_dx = rng.uniform(-240.0, 240.0, NG) * S
-mound = (1.0 - (so_dx / (240.0 * S)) ** 2) * 40.0 * S
-so_y = gy - mound * (rng.random(NG) ** 0.5) + rng.normal(0.0, 1.6, NG)
-so_col = np.stack([
-    lerp(55, 110, rng.random(NG)),
-    lerp(45, 85, rng.random(NG)),
-    lerp(65, 100, rng.random(NG))
-], axis=1)
-
-def render(t, buf):
-    """Renders the bouquet scene at simulation time t into numpy buffer buf."""
-    P_list, Z_list, C_list = [], [], []
-
-    def add(x, y, z, col):
-        P_list.append(np.stack([x, y], 1))
-        Z_list.append(np.broadcast_to(z, x.shape).astype(float))
-        C_list.append(col)
-
-    # 1. Floating Ambient Dust Motes
-    tw = 0.35 + 0.65 * (np.sin(t * d_f + d_ph) > 0.2)
-    yy = (d_y - t * d_sp) % H
-    add(d_x, yy, -1200, np.stack([255 * tw, 215 * tw, 240 * tw], 1) * 0.52)
-
-    # 2. Celestial Halo / Aura Behind the Bouquet
-    ha = float(smooth((t - 3.2) / 4.0)) * 0.95
-    if ha > 0.01:
-        cx0, cy0 = W / 2.0, H * 0.40
-        R = 340.0 * S
-        rot = t * 0.09
-        a = ang_ring + rot
-        add(cx0 + R * np.cos(a), cy0 + R * np.sin(a), -1000,
-            np.broadcast_to(np.array([255, 205, 230]) * ha * 0.60, (len(a), 3)))
-        for k, ac in enumerate(ang_c):
-            ca = rot * 1.25 + k * (math.pi * 2.0 / 7.0)
-            ox, oy = cx0 + R * math.cos(ca), cy0 + R * math.sin(ca)
-            a_sub = ac + rot
-            add(ox + R * 0.45 * np.cos(a_sub), oy + R * 0.45 * np.sin(a_sub), -1000,
-                np.broadcast_to(np.array([255, 185, 220]) * ha * 0.35, (len(a_sub), 3)))
-
-    # 3. Base Soil Mound
-    add(so_dx + gx, so_y, -600, so_col * 0.85)
-
-    # 4. Bouquet Stems Growth
-    stem_progress = smooth(t / T_GROW)
-    for st in stems_data:
-        m = st["s"] <= stem_progress
-        if m.any():
-            s_act = st["s"][m]
-            bx, by = eval_stem_spline(st["fl_idx"], s_act, t)
-            base_z = -120 + FLOWERS[st["fl_idx"]]["scale"] * 30.0
-            add(bx + st["jit"][m], by, base_z, st["col"][m])
-
-    # 5. Foliage Leaves
-    for lf in leaves_data:
-        lg = float(np.clip((stem_progress - lf["s0"]) * 2.6, 0.0, 1.0))
-        if lg <= 0.01:
+def build_leaves(points: Points, rng, spacing: float, rose_dirs: np.ndarray, lily_dirs: np.ndarray) -> None:
+    count = int(TAU * 2 * 1.56 ** 2 / (1.3 * spacing) ** 2)
+    index = np.arange(count)
+    height = 1.0 - 2.0 * (index + 0.5) / count
+    turn, ring = GOLDEN * index, np.sqrt(1.0 - height ** 2)
+    d = np.stack([ring * np.sin(turn), height, ring * np.cos(turn)], axis=1)
+    d, turn = d[height > -0.37], np.arctan2(d[:, 0], d[:, 2])[height > -0.37]
+    polar = np.arccos(d[:, 1])
+    tone = 0.28 + 0.22 * np.sin(9 * turn + 14 * polar) * np.sin(17 * polar - 4 * turn)
+    color = mix(rgb(LEAF_DARK), rgb(LEAF_LIGHT), tone) * 0.6
+    nearest = (d @ rose_dirs.T).argmax(axis=1)
+    for k, axis in enumerate(rose_dirs):
+        mine = (nearest == k) & (d @ axis < math.cos(0.20))
+        points.add(DOME_CENTER + d[mine] * 1.56, d[mine], color[mine], LEAF_M)
+        points.close(axis, -0.45)
+    for k in range(LEAF_COUNT):
+        azimuth = TAU * (k + rng.uniform(-0.3, 0.3)) / LEAF_COUNT
+        axis = direction(math.radians(rng.uniform(58, 86)), azimuth)
+        if (lily_dirs @ axis).max() > math.cos(0.36):
             continue
-        L = lf["L"] * lg
-        us, r, h = midrib(L, 0.88, 1.15)
-        u, v = lf["u"], lf["v"]
-        rr, hh = np.interp(u, us, r), np.interp(u, us, h)
-        wid = 16.0 * S * lf["prof"] * lg
+        side = normalize(np.cross(axis, [0.0, 1.0, 0.0]))
+        side = normalize(side + rng.uniform(-0.5, 0.5) * np.cross(axis, side))
+        back = np.cross(side, axis)
+        length, width = rng.uniform(0.95, 1.25), rng.uniform(0.13, 0.19)
+        s = np.linspace(0, 1, max(8, int(length / spacing)))[:, None]
+        v = np.linspace(-1, 1, max(5, int(2 * width / spacing)))[None]
+        w = width * np.sin(math.pi * s ** 0.8) ** 0.8
+        grid = (DOME_CENTER + axis * (1.45 + length * s)[..., None] + side * (w * v)[..., None]
+                + back * (0.22 * s ** 2 + 0.05 * np.abs(v))[..., None])
+        tone = np.clip(0.35 + 0.45 * s - 0.35 * np.exp(-(v / 0.22) ** 2) + rng.uniform(-0.1, 0.1), 0, 1)
+        points.add(grid, sheet_normals(grid), mix(rgb(LEAF_DARK), rgb(LEAF_LIGHT), tone), LEAF_M)
+        points.close()
 
-        fl_idx = lf["fl_idx"]
-        bx, by = eval_stem_spline(fl_idx, np.array([lf["s0"]]), t)
-        bx, by = float(bx[0]), float(by[0])
-        sway = math.sin(t * 1.3 + lf["phase"]) * 0.04
 
-        x = bx + lf["side"] * (rr + v * wid * 0.35) + sway * hh * lf["side"]
-        y = by - hh + v * wid
-        add(x, y, -95, lf["col"])
+def build_paper(points: Points, spacing: float) -> None:
+    stops = (0.0, 0.10, 0.16, 0.50, 0.78, 1.0, 1.2)
+    radii = (0.95, 0.42, 0.36, 1.34, 2.16, 2.76, 3.18)
+    heights = (-5.15, -4.42, -4.10, -2.10, -0.80, 0.02, 0.52)
+    for layer, (corners, turn, gap) in enumerate(((5, 0.2, 0.0), (6, 0.75, 0.09))):
+        a = np.linspace(0, TAU, int(TAU * 2.5 / spacing), endpoint=False)[None]
+        s = np.linspace(0, 1, int(6.4 / spacing))[:, None]
+        wedge = np.abs(((a / TAU * corners + turn) % 1.0) * 2 - 1)
+        q = s * (0.84 + (0.25 - 0.05 * layer) * wedge ** 1.2)
+        fold = np.sin(a * corners * 3 + 1.4 * layer) + 0.5 * np.sin(a * corners * 5 + 2.0)
+        r = np.interp(q, stops, radii) + gap * smoothstep(0.2, 0.8, q)
+        r = r * (1 + 0.040 * fold * smoothstep(0.02, 0.35, q) * (1 - 0.45 * q) + 0.05 * fold * smoothstep(0.12, 0.0, q))
+        y = np.interp(q, stops, heights) - 0.10 * layer * smoothstep(0.3, 0.9, q)
+        grid = np.stack([r * np.sin(a), y, r * np.cos(a)], axis=-1)
+        tone = 0.62 + 0.10 * fold + 0.22 * smoothstep(0.35, 1.0, s) - 0.45 * np.exp(-((q - 0.14) / 0.06) ** 2)
+        color = mix(rgb(PAPER_DARK), rgb(PAPER_LIGHT), np.clip(tone, 0, 1))
+        color = mix(color, rgb((255, 226, 232)), 0.75 * smoothstep(0.975, 0.99, s))
+        nrm = sheet_normals(grid)
+        order = spread_order(*grid.shape[:2])
+        keep = (order * 7.0) % 1.0 < 1.15 * r / 2.9
+        for rows in np.array_split(np.arange(grid.shape[0]), 14):
+            for cols in np.array_split(np.arange(grid.shape[1]), 24):
+                part = np.ix_(rows, cols)
+                mask = keep[part]
+                points.add(grid[part][mask], nrm[part][mask], color[part][mask], PAPER_M, order[part][mask])
+                middle = a[0, cols].mean()
+                inner = q[part].mean() < 0.70
+                points.close((math.sin(middle), 0.0, math.cos(middle)) if inner else (0.0, 0.0, 0.0), -0.15)
 
-    # 6. Starry Filler Blossoms (Baby's Breath)
-    for sprig in filler_sprigs:
-        sp_t = smooth((t - sprig["t_start"]) / 2.5)
-        if sp_t > 0.01:
-            sway_fx = math.sin(t * 1.5 + sprig["phase"]) * 3.0 * S
-            pts = sprig["pts"] * sp_t
-            px = sprig["x"] + pts[:, 0] + sway_fx
-            py = sprig["y"] + pts[:, 1]
-            twinkle = 0.75 + 0.25 * math.sin(t * 3.5 + sprig["phase"])
-            col = np.array([255, 250, 235], dtype=float) * (sp_t * twinkle)
-            add(px, py, 60.0, np.broadcast_to(col, (len(px), 3)))
 
-    # 7. Satin Ribbon & Bow (forms as stems reach tie point)
-    rib_progress = float(smooth((t - 2.0) / 2.2))
-    if rib_progress > 0.01:
-        rib_mask = rib_u <= rib_progress
-        if rib_mask.any():
-            shimmer = 0.95 + 0.08 * math.sin(t * 2.0)
-            add(rib_x[rib_mask], rib_y[rib_mask], rib_z[rib_mask], rib_col[rib_mask] * shimmer)
+def build_ribbon(points: Points, spacing: float) -> None:
+    a = np.linspace(0, TAU, int(TAU * 0.5 / spacing), endpoint=False)[None]
+    h = np.linspace(-1, 1, max(6, int(0.34 / spacing)))[:, None]
+    r = 0.44 + 0.03 * np.cos(h * 2.5)
+    band = np.stack([r * np.sin(a), -4.22 + 0.17 * h * np.ones_like(a), r * np.cos(a)], axis=-1)
+    tone = 0.80 + 0.2 * np.sin(h * 9) * np.ones_like(a)
+    points.add(band, sheet_normals(band), mix(rgb(RIBBON_DARK), rgb(RIBBON_LIGHT), tone), RIBBON_M)
 
-    # 8. Flowers Blooming (Staggered Opening & 3D Pointillism)
-    for f_idx, fl_obj in enumerate(flower_data):
-        fl_info = fl_obj["info"]
-        t_s = fl_info["t_start"]
-        dur = fl_info["duration"]
+    front = np.array([0.0, -4.20, 0.52])
+    for sign in (-1, 1):
+        loop = bezier([(0, 0, 0), (sign * 0.85, 0.80, 0.16), (sign * 1.45, -0.25, 0.20), (0, 0, 0.10)], 60)
+        tail = bezier([(0, 0, 0.05), (sign * 0.20, -0.35, 0.22), (sign * 0.28, -0.75, 0.20),
+                       (sign * 0.62, -1.22, 0.30)], 40)
+        for path, width, is_loop in ((loop, 0.17, True), (tail, 0.13, False)):
+            n = int(path_length(path) / spacing)
+            t = np.linspace(0, 1, n)
+            center = resample(path, n)
+            flat = normalize(np.cross(np.gradient(center, axis=0), [0.0, 0.0, 1.0]))
+            across = normalize(0.75 * flat + [0.0, 0.0, 0.66])
+            v = np.linspace(-1, 1, max(6, int(2 * width / spacing)))
+            pinch = smoothstep(1.0, 0.7, t) if is_loop else 1.0
+            w = width * (0.35 + 0.65 * smoothstep(0, 0.3, t) * pinch)
+            grid = front + center[:, None] + across[:, None] * (w[:, None] * v[None])[..., None]
+            tone = np.clip(0.55 + 0.45 * np.abs(v)[None] + 0.2 * np.sin(5 * t)[:, None], 0, 1)
+            points.add(grid, sheet_normals(grid), mix(rgb(RIBBON_DARK), rgb(RIBBON_LIGHT), tone), RIBBON_M)
+    ball = normalize(np.random.default_rng(1).normal(0, 1, (900, 3)))
+    points.add(front + (0, 0, 0.08) + ball * (0.13, 0.15, 0.11), ball, rgb(RIBBON_LIGHT), RIBBON_M)
+    points.close()
 
-        # Current receptacle head location
-        hx, hy = eval_stem_spline(f_idx, np.array([min(1.0, stem_progress)]), t)
-        hx, hy = float(hx[0]), float(hy[0])
 
-        e = smooth((t - t_s) / dur)
-        rev = float(smooth((t - t_s + 0.4) / 1.7))
+class Lilies:
+    STEPS = 320
 
-        if rev > 0.01:
-            # Dynamic flower orientation with gentle breathing sway
-            breeze = math.sin(t * 1.1 + f_idx * 1.2) * 0.04
-            pitch = fl_info["base_pitch"] + breeze
-            yaw = fl_info["base_yaw"] + breeze * 0.6
-            roll = fl_info["base_roll"] + breeze * 0.4
-            R_mat = get_rotation_matrix(pitch, yaw, roll)
+    def __init__(self, axes: list[np.ndarray], spacing: float):
+        rng = np.random.default_rng(SEED + 2)
+        self.count = len(axes)
+        self.frames = np.stack([flower_frame(a, rng.uniform(0, TAU)) for a in axes]).astype(np.float32)
+        self.origins = np.stack([DOME_CENTER + a * 1.80 for a in axes]).astype(np.float32)
+        self.size = rng.uniform(0.95, 1.06, self.count).astype(np.float32)
+        self.offset = rng.uniform(0, TAU, self.count)
+        fields, self.chunks = [], []
+        start = 0
+        for lily, axis in enumerate(axes):
+            parts = []
+            for k in range(6):
+                petal = self._petal(lily, k, rng, spacing)
+                parts += [petal, self._dew(lily, k, rng, spacing)]
+            joined = [np.concatenate(f) for f in zip(*parts)]
+            rank = np.argsort(joined[-1], kind="stable")
+            fields.append([f[rank] for f in joined[:-1]])
+            self.chunks.append((start, len(rank), self.origins[lily] + axis * 0.45, 1.30, axis, -0.75))
+            start += len(rank)
+        (self.lily, self.row, self.step, phi, self.across, self.lift,
+         self.tilt_v, self.tilt_s, color, material) = (np.concatenate(f) for f in zip(*fields))
+        self.petals = start
+        self.cos_phi, self.sin_phi = np.cos(phi), np.sin(phi)
 
-            # Render Petals
-            for p in fl_obj["petals"]:
-                Ls = p["L"] * (0.45 + 0.55 * e) * (0.35 + 0.65 * rev)
-                a0 = lerp(p["ac"], p["ao"], e)
-                curl = (0.12 + 0.88 * e) * p["curl"]
-                us, r, h = midrib(Ls, a0, curl)
+        stamen_pos, stamen_nrm, stamen_color, stamen_material, _ = self._stamens(spacing * 1.35)
+        self.stamen_pos, self.stamen_nrm = stamen_pos, stamen_nrm
+        for lily, axis in enumerate(axes):
+            self.chunks.append((start, len(stamen_pos), self.origins[lily] + axis * 0.45, 0.70, axis, -0.75))
+            start += len(stamen_pos)
+        self.color = np.concatenate([color, np.tile(stamen_color, (self.count, 1))]).astype(np.float32)
+        self.material = np.concatenate([material, np.tile(stamen_material, self.count)])
+        self.owner = np.concatenate([self.lily, np.repeat(np.arange(self.count), len(stamen_pos))])
 
-                pu, pv = p["pu"], p["pv"]
-                mk = (pu <= rev) & p["keep"]
-                u_pts = pu[mk]
-                v_pts = pv[mk]
-                pr_pts = p["prof"][mk]
+    def _surface(self, s, v, width, wave_phase):
+        shape = np.maximum(np.sin(math.pi * (0.07 + 0.93 * s) ** 0.95), 0.0) ** 0.80
+        wave = 17 * s + wave_phase + 1.2 * np.sign(v)
+        lift = (0.17 * v ** 2 - 0.055 * np.exp(-(v / 0.16) ** 2)) * shape * width / 0.29
+        lift = lift + 0.050 * np.sin(wave) * np.abs(v) ** 2.5 * shape
+        tilt_v = -(0.80 * v + 0.55 * np.sign(v) * np.exp(-((np.abs(v) - 0.12) / 0.14) ** 2)
+                   + 0.10 * np.sin(v * 30.0) * (1 - v ** 2))
+        tilt_s = -0.48 * np.cos(wave) * np.abs(v) ** 2.5
+        return shape, lift, tilt_v, tilt_s
 
-                rr = np.interp(u_pts, us, r)
-                hh = np.interp(u_pts, us, h)
-                wid = p["Wm"] * (0.55 + 0.45 * e) * pr_pts * (0.35 + 0.65 * rev)
-                ph = p["phi"]
+    def _petal_color(self, s, v):
+        edge = 0.80 + 0.06 * np.sin(23 * s + 2.0 * np.sign(v)) - 0.22 * smoothstep(0.55, 1.0, s)
+        blush = smoothstep(edge + 0.14, edge - 0.40, np.abs(v)) * (0.25 + 0.75 * smoothstep(1.04, 0.62, s))
+        color = mix(rgb(LILY_WHITE), rgb(LILY_PINK), blush)
+        heart = np.exp(-(v / (0.46 - 0.22 * s)) ** 2) * smoothstep(1.02, 0.50, s)
+        color = mix(color, rgb(LILY_DEEP), 0.80 * heart)
+        vein = 0.5 + 0.5 * np.cos(v * 30.0 * (1.0 - 0.15 * s))
+        color = mix(color, rgb(LILY_DEEP), 0.20 * vein ** 3 * blush)
+        rib = np.exp(-(v / 0.055) ** 2) * smoothstep(0.95, 0.60, s)
+        color = mix(color, rgb(LILY_WHITE), 0.28 * rib)
+        nectar = smoothstep(0.30, 0.12, s) * np.exp(-(v / 0.30) ** 2)
+        color = mix(color, rgb(LILY_WHITE), 0.55 * smoothstep(0.26, 0.10, s))
+        color = mix(color, rgb(LILY_THROAT), nectar)
+        return color * (0.60 + 0.40 * smoothstep(0.0, 0.20, s))[..., None]
 
-                # Local petal coordinates
-                X = rr * math.cos(ph) - v_pts * wid * math.sin(ph)
-                Z = rr * math.sin(ph) + v_pts * wid * math.cos(ph)
-                Y = hh + (v_pts ** 2) * wid * (0.30 * (1.0 - e) - 0.25 * e)
+    def _petal(self, lily: int, k: int, rng, spacing: float):
+        kind = k % 2
+        width = SEPAL_WIDTH if kind else PETAL_WIDTH
+        self.wave_phase = rng.uniform(0, TAU)
+        ns, nv = int(LILY_LENGTH / spacing), max(7, int(2 * width / spacing))
+        grids = np.meshgrid(np.linspace(0, 1, ns), np.linspace(-1, 1, nv), indexing="ij")
+        order = spread_order(ns, nv).ravel()
+        s, v = (g.ravel() for g in grids)
+        shape, lift, tilt_v, tilt_s = self._surface(s, v, width, self.wave_phase)
+        color = self._petal_color(s, v)
+        freckles = 30 if kind else 46
+        fs = 0.16 + 0.48 * rng.random(freckles) ** 0.9
+        fv = rng.uniform(-0.70, 0.70, freckles)
+        size = rng.uniform(0.010, 0.018, freckles)
+        ds = (s[:, None] - fs) * LILY_LENGTH / 1.5
+        dv = (v[:, None] - fv) * width
+        bump = np.exp(-(ds ** 2 + dv ** 2) / size ** 2)
+        strongest = bump.argmax(axis=1)
+        rows = np.arange(len(s))
+        peak = bump[rows, strongest]
+        lift = lift + 0.014 * peak
+        tilt_v = tilt_v + 0.9 * peak * dv[rows, strongest] / size[strongest]
+        tilt_s = tilt_s + 0.9 * peak * ds[rows, strongest] / size[strongest]
+        color = mix(color, rgb(LILY_SPOT), 0.92 * np.minimum(1.25 * peak, 1.0))
+        return self._fields(lily, k, s, v * shape * width, lift, tilt_v, tilt_s, color, LILY_M, order)
 
-                # Rotate via flower orientation matrix
-                P_local = np.stack([X, Y, Z], axis=0)
-                P_rot = R_mat @ P_local
+    def _dew(self, lily: int, k: int, rng, spacing: float):
+        width = SEPAL_WIDTH if k % 2 else PETAL_WIDTH
+        at_s, at_v = rng.uniform(0.34, 0.90, DEW_PER_PETAL), rng.uniform(-0.75, 0.75, DEW_PER_PETAL)
+        radius = rng.uniform(0.016, 0.034, DEW_PER_PETAL)
+        n = max(5, int(2 * 0.034 / (spacing * 0.8)))
+        a, b = (g.ravel() for g in np.meshgrid(np.linspace(-1, 1, n), np.linspace(-1, 1, n), indexing="ij"))
+        inside = np.hypot(a, b) <= 1.0
+        a, b = a[inside], b[inside]
+        drop = np.repeat(np.arange(DEW_PER_PETAL), len(a))
+        a, b = np.tile(a, DEW_PER_PETAL), np.tile(b, DEW_PER_PETAL)
+        s = np.clip(at_s[drop] + a * radius[drop] / LILY_LENGTH, 0, 1)
+        shape, lift, _, _ = self._surface(at_s[drop], at_v[drop], width, self.wave_phase)
+        dome = np.sqrt(np.maximum(1.0 - a ** 2 - b ** 2, 0.0))
+        across = at_v[drop] * shape * width + b * radius[drop]
+        color = mix(self._petal_color(at_s[drop], at_v[drop]), rgb((255, 250, 255)), 0.12 + 0.50 * smoothstep(0.2, 1.0, -a))
+        color = color * (0.74 + 0.26 * dome)[:, None]
+        order = np.linspace(0, 1, len(s), endpoint=False)
+        return self._fields(lily, k, s, across, lift + 0.008 + 0.75 * radius[drop] * dome,
+                            1.1 * b, 1.1 * a, color, DEW_M, order)
 
-                Xp = P_rot[0]
-                Yp = P_rot[1]
-                Zp = P_rot[2]
+    def _fields(self, lily, k, s, across, lift, tilt_v, tilt_s, color, material, order):
+        n = len(s)
+        small = [f.astype(np.float32) for f in (np.full(n, TAU * k / 6), across, lift, tilt_v, tilt_s, color)]
+        return (np.full(n, lily), np.full(n, lily * 2 + k % 2), np.rint(s * self.STEPS).astype(np.int64),
+                *small, np.full(n, material, np.int8), order)
 
-                # Depth shading
-                shade = 0.55 + 0.45 * np.clip(Zp / p["L"] * 0.85 + 0.5, 0.0, 1.0)
-                col = p["base"][mk].copy()
-                tint = ((1.0 - e) * np.clip(u_pts * 1.3, 0.0, 1.0) * 0.6)[:, None]
-                col = col * (1.0 - tint) + np.array([135, 205, 125]) * tint
+    def _stamens(self, spacing: float):
+        points = Points()
+        up = np.array([0.0, 1.0, 0.0])
+        for k in range(7):
+            angle = TAU * (k + 0.5) / 6
+            is_pistil = k == 6
+            out = np.array([math.cos(angle), 0, math.sin(angle)])
+            reach = 0.90 if is_pistil else 0.72
+            spread = 0.14 if is_pistil else 0.46
+            path = bezier([up * 0.05, up * reach * 0.4 + out * 0.17 * spread,
+                           up * reach * 0.8 + out * 0.38 * spread, up * reach + out * spread], 24)
+            radius = (0.022, 0.018, 0.020) if is_pistil else (0.018, 0.013, 0.009)
+            points.add(*tube(path, radius, spacing * 0.8), rgb(FILAMENT_COLOR), STAMEN_M)
+            if is_pistil:
+                ball = normalize(np.random.default_rng(2).normal(0, 1, (900, 3)))
+                lobes = 1.0 + 0.22 * np.cos(3 * np.arctan2(ball[:, 2], ball[:, 0]))
+                points.add(path[-1] + ball * (0.058, 0.035, 0.058) * lobes[:, None], ball, rgb(STIGMA_COLOR), STAMEN_M)
+            else:
+                along = np.linspace(-1, 1, 14)[:, None]
+                tangent = np.cross(up, out)
+                bar = path[-1] + 0.100 * along * tangent - 0.030 * along ** 2 * up
+                points.add(*tube(bar, (0.016, 0.036, 0.040, 0.036, 0.016), spacing * 0.7), rgb(ANTHER_COLOR), STAMEN_M)
+        points.close()
+        return points.build()
 
-                # Add to buffer
-                add(hx + Xp, hy - Yp, Zp + (f_idx * 15.0), col * shade[:, None])
+    def curves(self, bloom: np.ndarray):
+        s = np.linspace(0, 1, self.STEPS + 1)
+        knots = np.array((0, 0.2, 0.4, 0.6, 0.8, 1.0))
+        closed = np.interp(s, knots, (24, 14, 4, -4, -10, -15))
+        opened = np.stack([np.interp(s, knots, (22, 38, 56, 76, 108, 158)),
+                           np.interp(s, knots, (26, 43, 64, 88, 124, 176))])
+        theta = np.radians(closed + (opened[None] - closed) * bloom[:, None, None]).reshape(-1, self.STEPS + 1)
+        step = LILY_LENGTH / self.STEPS
+        r = np.maximum(0.05 + np.cumsum(np.sin(theta), axis=1) * step, 0.01)
+        h = np.cumsum(np.cos(theta), axis=1) * step
+        return tuple(a.astype(np.float32) for a in (np.sin(theta), np.cos(theta), r, h, bloom))
 
-            # Render Stamens & Pollen Anthers
-            if e > 0.28:
-                sr = float(smooth((e - 0.28) / 0.42))
-                for sdat in fl_obj["stam"]:
-                    Ls = 185.0 * fl_info["scale"] * (0.4 + 0.6 * e) * sr
-                    us, r, h = midrib(Ls, lerp(0.15, 0.60, e), 0.55 * e)
-                    u_s = rng.random(40)
-                    rr = np.interp(u_s, us, r)
-                    hh = np.interp(u_s, us, h)
-                    ph = sdat["phi"]
+    def petal_positions(self, ids: np.ndarray, curves, turn: np.ndarray) -> np.ndarray:
+        sin, cos, r, h, bloom = curves
+        lily, key = self.lily[ids], self.row[ids] * (self.STEPS + 1) + self.step[ids]
+        lift = self.lift[ids]
+        radial = r.ravel()[key] - lift * cos.ravel()[key]
+        height = h.ravel()[key] + lift * sin.ravel()[key]
+        across = self.across[ids] * (0.55 + 0.45 * bloom)[lily]
+        c, s = self.cos_phi[ids], self.sin_phi[ids]
+        local = np.stack([radial * c - across * s, height, radial * s + across * c], axis=1)
+        return self._place(local * self.size[lily][:, None], lily, turn, True)
 
-                    st_px = rr * math.cos(ph)
-                    st_pz = rr * math.sin(ph)
-                    st_py = hh
+    def petal_normals(self, ids: np.ndarray, curves, turn: np.ndarray) -> np.ndarray:
+        sin, cos, _, _, _ = curves
+        key = self.row[ids] * (self.STEPS + 1) + self.step[ids]
+        sn, cs, along, side = sin.ravel()[key], cos.ravel()[key], self.tilt_s[ids], self.tilt_v[ids]
+        radial, height = along * sn - cs, sn + along * cs
+        c, s = self.cos_phi[ids], self.sin_phi[ids]
+        local = np.stack([radial * c - side * s, height, radial * s + side * c], axis=1)
+        return normalize(self._place(local, self.lily[ids], turn, False))
 
-                    P_st = R_mat @ np.stack([st_px, st_py, st_pz], axis=0)
-                    add(hx + P_st[0], hy - P_st[1], P_st[2] + 20.0,
-                        np.broadcast_to(np.array([245, 235, 195]), (40, 3)).astype(float))
+    def stamen_positions(self, ids: np.ndarray, curves, turn: np.ndarray) -> np.ndarray:
+        lily, point = np.divmod(ids, len(self.stamen_pos))
+        grow = (0.35 + 0.65 * curves[4])[lily]
+        local = self.stamen_pos[point] * np.stack([grow ** 2, grow, grow ** 2], axis=1)
+        return self._place(local * self.size[lily][:, None], lily, turn, True)
 
-                    # Golden pollen anther tips
-                    tx_pt = r[-1] * math.cos(ph)
-                    tz_pt = r[-1] * math.sin(ph)
-                    ty_pt = h[-1]
-                    P_tip = R_mat @ np.array([tx_pt, ty_pt, tz_pt])
+    def stamen_normals(self, ids: np.ndarray, curves, turn: np.ndarray) -> np.ndarray:
+        lily, point = np.divmod(ids, len(self.stamen_pos))
+        return self._place(self.stamen_nrm[point], lily, turn, False)
 
-                    an = sdat["an"] * 4.5 * S
-                    ac = np.broadcast_to(np.array([255, 160, 45]), (30, 3)).astype(float) * (0.8 + 0.4 * rng.random((30, 1)))
-                    add(hx + P_tip[0] + an[:, 0], hy - P_tip[1] + an[:, 1], P_tip[2] + 25.0, ac)
+    def _place(self, local: np.ndarray, lily: np.ndarray, turn: np.ndarray, moved: bool) -> np.ndarray:
+        world = np.einsum("ij,ijk->ik", local, (self.frames @ turn)[lily])
+        return world + (self.origins @ turn)[lily] if moved else world
 
-    # 9. Floating Glowing Pollen & Drifting Firefly Particles
-    for i in range(NF):
-        src_fl = f_fl_source[i]
-        fl_info = FLOWERS[src_fl]
-        t_s = fl_info["t_start"]
-        e_src = smooth((t - t_s) / fl_info["duration"])
 
-        if e_src > 0.5:
-            fa = float(smooth((e_src - 0.5) / 0.4))
-            q = (t * f_sp[i] + f_off[i]) % 1.0
-            shx, shy = eval_stem_spline(src_fl, np.array([1.0]), t)
-            shx, shy = float(shx[0]), float(shy[0])
+class Butterfly:
+    def __init__(self, spacing: float):
+        half = BUTTERFLY_SPAN / 2
+        g = np.arange(-1.1, 1.1, spacing * 0.75 / half)
+        x, z = (a.ravel() for a in np.meshgrid(g[g > 0], g))
+        r, a = np.hypot(x, z), np.degrees(np.arctan2(z, x))
+        fore = np.interp(a, (-12, 2, 22, 42, 58, 72), (0.40, 0.74, 0.96, 1.08, 0.80, 0.0))
+        hind = np.interp(a, (-84, -70, -48, -28, -8, 6), (0.0, 0.55, 0.80, 0.80, 0.66, 0.0))
+        limit = np.maximum(fore, hind)
+        ok = r < limit
+        x, z, a, q = x[ok], z[ok], a[ok], r[ok] / limit[ok]
+        color = mix(rgb(MORPHO_LIGHT), rgb(MORPHO_BLUE), smoothstep(0.10, 0.62, q))
+        color = mix(color, rgb(MORPHO_EDGE), smoothstep(0.80, 0.88, q))
+        color = mix(color, rgb((230, 240, 255)), smoothstep(0.90, 0.93, q) * (np.sin(a * 0.42) > 0.75))
+        self.wing = np.stack([x, z], axis=1) * half
+        parts = [tube(np.array([(0, 0, -0.52), (0, 0.02, 0), (0, 0.02, 0.46)]) * half,
+                      np.array([0.02, 0.06, 0.07, 0.10, 0.07, 0.05]) * half, spacing * 0.6)]
+        for sign in (-1, 1):
+            parts.append(tube(np.array([(0, 0.03, 0.42), (sign * 0.12, 0.12, 0.62), (sign * 0.24, 0.16, 0.80)]) * half,
+                              0.012, spacing * 0.6))
+        self.body, self.body_n = (np.concatenate([p[i].reshape(-1, 3) for p in parts]) for i in (0, 1))
+        body_color = np.tile(rgb((92, 70, 62)), (len(self.body), 1))
+        self.color = np.concatenate([color, color, body_color]).astype(np.float32)
+        self.material = np.full(len(self.color), WING_M, np.int8)
 
-            fx = shx + f_dr[i] * q + math.sin(q * 7.5 + f_ph[i]) * 35.0 * S
-            fy = (shy - 80.0 * S) + q * (gy - shy + 120.0 * S)
-            fade = (1.0 - q) * fa
-            pcol = np.array([255, 205, 95]) if (f_ph[i] > 3.1) else np.array([255, 165, 215])
-            add(np.array([fx]), np.array([fy]), 350.0, (pcol * fade).reshape(1, 3))
+    @staticmethod
+    def path(seconds: float) -> np.ndarray:
+        phase = TAU * seconds / LOOP_SECONDS
+        early = max(0.0, -seconds / INTRO_SECONDS) if INTRO_SECONDS > 0 else 0.0
+        orbit = phase - TAU * INTRO_TURNS * early ** 1.6
+        height = 2.15 + 0.28 * math.sin(2 * phase + 0.6) + 0.10 * math.sin(5 * phase)
+        return np.array([2.30 * math.sin(orbit) - 5.0 * early ** 7, height - 6.6 * early ** 1.4,
+                         (1.9 + 0.5 * early) * math.cos(orbit)])
 
-    # --- Depth Sort & Splat Rendering ---
-    x = np.concatenate([p[:, 0] for p in P_list])
-    y = np.concatenate([p[:, 1] for p in P_list])
-    z = np.concatenate(Z_list)
-    c = np.concatenate(C_list)
+    def pose(self, seconds: float) -> tuple[np.ndarray, np.ndarray]:
+        phase = TAU * seconds / LOOP_SECONDS
+        beat = math.sin(BUTTERFLY_FLAPS * phase)
+        flap = math.radians(24 + 40 * beat)
+        c, s = math.cos(flap), math.sin(flap)
+        x, z = self.wing.T
+        right = np.stack([x * c, x * s, z], axis=1)
+        pos = np.concatenate([right, right * (-1, 1, 1), self.body])
+        nrm = np.concatenate([np.tile([-s, c, 0.0], (len(x), 1)), np.tile([s, c, 0.0], (len(x), 1)), self.body_n])
+        ahead = normalize((self.path(seconds + 0.04) - self.path(seconds - 0.04)) * (1.0, 0.6, 1.0))
+        side = normalize(np.cross([-0.15, 1.0, 0.75], ahead))
+        frame = np.stack([side, np.cross(ahead, side), ahead])
+        where = self.path(seconds) + (0, -0.05 * beat, 0)
+        return pos @ frame + where, nrm @ frame
 
-    # Sort back-to-front
-    order = np.argsort(z, kind='stable')
-    x = x[order]
-    y = y[order]
-    c = np.clip(c[order], 0, 255).astype(np.uint8)
 
-    ix = x.astype(int)
-    iy = y.astype(int)
-    valid = (ix >= 0) & (ix < W - 2) & (iy >= 0) & (iy < H - 2)
+class Intro:
+    def __init__(self, size: tuple[int, int], arrive: np.ndarray, weight: np.ndarray, trail: np.ndarray, dots: int):
+        rng = np.random.default_rng(5)
+        self.size = size
+        jitter = rng.uniform(-0.03, 0.03, len(arrive))
+        self.arrive = INTRO_FLIGHT + np.clip(arrive + jitter, 0.0, 1.0) * (0.98 - INTRO_FLIGHT)
+        dots = int(dots * min(1.0, 1.2 * size[0] / WIDTH))
+        self.pick = np.argsort(rng.random(len(arrive)) / weight)[:dots]
+        launch = self.arrive[self.pick] - INTRO_FLIGHT
+        moments = np.linspace(0, 1, len(trail))
+        self.start = np.stack([np.interp(launch, moments, trail[:, k]) for k in (0, 1)], axis=1)
+        self.start += rng.normal(0, 0.022 * size[0], self.start.shape)
+        self.drift = np.stack([rng.normal(0, 0.10, len(self.pick)), rng.uniform(0.02, 0.16, len(self.pick))], axis=1)
+        self.drift *= size[0]
 
-    ix, iy, c = ix[valid], iy[valid], c[valid]
+    def age(self, t: float) -> np.ndarray:
+        return (t - self.arrive) * INTRO_SECONDS
 
-    # Clear buffer to background
-    buf[:] = BG
+    def flying(self, t: float) -> tuple[np.ndarray, np.ndarray]:
+        p = 1.0 + (t - self.arrive[self.pick]) / INTRO_FLIGHT
+        fly = np.flatnonzero((p > 0) & (p < 1))
+        return fly, p[fly]
 
-    # 2x2 Pointillism Particle Splat
-    buf[ix, iy] = c
-    buf[ix + 1, iy] = c
-    buf[ix, iy + 1] = c
-    buf[ix + 1, iy + 1] = c
+    def draw(self, canvas: pygame.Surface, fly: np.ndarray, progress: np.ndarray,
+             target: np.ndarray, color: np.ndarray) -> None:
+        p = progress[:, None]
+        ease = smoothstep(0.0, 1.0, p)
+        xy = self.start[fly] * (1 - ease) + target * ease + self.drift[fly] * np.sin(math.pi * p)
+        x, y = np.rint(xy).astype(np.int64).T
+        shade = mix(color, rgb(DUST_COLOR), 0.85 * (1.0 - p[:, 0]) ** 1.5)
+        shade = np.clip(shade, 0, 255).astype(np.uint32)
+        packed = (shade[:, 0] << 16) | (shade[:, 1] << 8) | shade[:, 2]
+        dot = max(1, round(INTRO_DOT_SIZE * self.size[0] / WIDTH))
+        ok = (x >= 0) & (y >= 0) & (x < self.size[0] - dot) & (y < self.size[1] - dot)
+        x, y, packed = x[ok], y[ok], packed[ok]
+        pixels = pygame.surfarray.pixels2d(canvas)
+        for dx in range(dot):
+            for dy in range(dot):
+                pixels[x + dx, y + dy] = packed
+        del pixels
 
-def glow(screen):
-    """Smooth additive glow/bloom post-processing effect."""
-    small = pygame.transform.smoothscale(screen, (W // 10, H // 10))
-    big = pygame.transform.smoothscale(small, (W, H))
-    screen.blit(big, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
 
-def main():
-    pygame.init()
+class Scene:
+    def __init__(self, width: int, height: int, cell_w: int, cell_h: int):
+        self.cell_w, self.cell_h = cell_w, cell_h
+        self.cols, self.rows = math.ceil(width / cell_w), math.ceil(height / cell_h)
+        self.cx, self.cy = width / 2, height / 2
+        self.focal = width * CAMERA_DISTANCE / VIEW_WIDTH
+        coarse = 0.80 * cell_w / self.focal * CAMERA_DISTANCE
+        spacing = coarse / CLOSEUP_ZOOM
 
-    # Headless rendering mode: python bouquet.py --frame <time> <output.png>
-    if len(sys.argv) >= 4 and sys.argv[1] == '--frame':
-        os.environ['SDL_VIDEODRIVER'] = 'dummy'
-        pygame.display.init()
-        screen = pygame.display.set_mode((W, H))
-        buf = np.zeros((W, H, 3), np.uint8)
-        render(float(sys.argv[2]), buf)
-        pygame.surfarray.blit_array(screen, buf)
-        glow(screen)
-        pygame.image.save(screen, sys.argv[3])
-        print(f"Frame at t={sys.argv[2]} saved to {sys.argv[3]}")
-        return
+        lily_dirs, rose_dirs = arrange()
+        rng = np.random.default_rng(SEED + 1)
+        points = Points()
+        build_paper(points, spacing * PAPER_GRAIN)
+        build_ribbon(points, coarse / 1.5)
+        build_leaves(points, rng, spacing, np.array(rose_dirs), np.array(lily_dirs))
+        kept = rose_visibility(spacing * 1.1)
+        for axis in rose_dirs:
+            cream = rng.random() < ROSE_CREAM_RATIO
+            light, dark = (ROSE_CREAM, ROSE_CREAM_DARK) if cream else (ROSE_PINK, ROSE_PINK_DARK)
+            build_rose(points, axis, light, dark, rng.uniform(0, TAU), spacing * 1.1, np.array(lily_dirs), kept)
+        self.pos, self.nrm, color, material, chunks = points.build()
+        self.lilies = Lilies(lily_dirs, spacing)
+        self.butterfly = Butterfly(coarse / 2.0) if BUTTERFLY else None
+        moving = [self.lilies] + ([self.butterfly] if BUTTERFLY else [])
+        self.color = np.concatenate([color] + [m.color for m in moving])
+        self.material = np.concatenate([material] + [m.material for m in moving])
+        self.fixed = len(self.pos)
+        self.petal_end = self.fixed + self.lilies.petals
+        self.bouquet = self.fixed + len(self.lilies.color)
+        chunks = chunks + [(self.fixed + c[0], *c[1:]) for c in self.lilies.chunks]
+        self.chunk_start, self.chunk_count, centers, radii, axes, hidden = zip(*chunks)
+        self.chunk_center, self.chunk_axis = (np.array(a, np.float32) for a in (centers, axes))
+        self.chunk_radius, self.chunk_hidden = np.array(radii), np.array(hidden)
+        self.chunk_paper = self.material[np.array(self.chunk_start)] == PAPER_M
+        self.pool = ThreadPoolExecutor(WORKERS)
+        self.detail = 1.0
+        self.hero = self.lilies.origins[CLOSEUP_LILY] + self.lilies.frames[CLOSEUP_LILY, 1] * 0.45
+        self.intro = Intro((width, height), *self._intro_plan(), self._trail(), INTRO_DOTS)
 
-    # Interactive windowed display
-    screen = pygame.display.set_mode((W, H))
-    pygame.display.set_caption("Pointillism Blooming Bouquet")
+    def _trail(self) -> np.ndarray:
+        tilt = math.radians(CAMERA_TILT)
+        x, y, z = np.array([Butterfly.path((t - 1.0) * INTRO_SECONDS) for t in np.linspace(0, 1, 240)]).T
+        zoom = self.focal / (CAMERA_DISTANCE - y * math.sin(tilt) - z * math.cos(tilt))
+        lifted = y * math.cos(tilt) - z * math.sin(tilt) + CENTER_HEIGHT
+        return np.stack([self.cx + zoom * x, self.cy - zoom * lifted], axis=1)
+
+    def _intro_plan(self) -> tuple[np.ndarray, np.ndarray]:
+        height = np.concatenate([self.pos[:, 1], self.lilies.origins[self.lilies.owner, 1]])
+        climb = np.clip((height + 5.2) / 7.0, 0, 1)
+        material = self.material[:self.bouquet]
+        is_wrap = np.isin(material, (PAPER_M, RIBBON_M))
+        is_lily = np.isin(material, (LILY_M, STAMEN_M, DEW_M))
+        arrive = np.where(is_wrap, 0.70 * climb, np.where(is_lily, 0.02 + 0.80 * climb, 0.05 + 0.80 * climb))
+        return arrive, np.where(is_lily, 2.0, 1.0)
+
+    def bloom(self, phase: float, t: float) -> np.ndarray:
+        order = np.linspace(0.30, 0, self.lilies.count)
+        opened = smoothstep(0, 1, (t - BLOOM_START) / (BLOOM_END - BLOOM_START) * 1.30 - order)
+        return opened * (1.0 - BREATH * (0.5 + 0.5 * np.sin(2 * phase + self.lilies.offset)))
+
+    def adapt(self, elapsed: float) -> None:
+        change = 0.90 if elapsed > 0.85 / FPS else 1.02
+        self.detail = min(1.0, max(PREVIEW_DETAIL, self.detail * change))
+
+    def closeness(self, phase: float, t: float) -> float:
+        if t < 1:
+            return 0.0
+        begin, full, leave, end = CLOSEUP_TIMES
+        u = phase / TAU
+        return float(smoothstep(begin, full, u) * smoothstep(end, leave, u))
+
+    def _select(self, turn: np.ndarray, zoom: float, pan: np.ndarray, forming: bool) -> np.ndarray:
+        center = self.chunk_center @ turn
+        scale = self.focal * zoom / (CAMERA_DISTANCE - center[:, 2])
+        reach = self.chunk_radius * scale * 1.15
+        seen = np.abs(scale * (center[:, 0] - pan[0])) < self.cx + reach
+        seen &= np.abs(scale * (center[:, 1] - pan[1])) < self.cy + reach
+        seen &= ((self.chunk_axis @ turn)[:, 2] > self.chunk_hidden) | (forming & self.chunk_paper)
+        grain = np.where(self.chunk_paper, PAPER_GRAIN ** 2, 1.0)
+        share = np.minimum(1.0, 0.85 * self.detail * grain * (zoom / CLOSEUP_ZOOM) ** 2)
+        ranges = [np.arange(self.chunk_start[i], self.chunk_start[i] + math.ceil(self.chunk_count[i] * share[i]))
+                  for i in np.flatnonzero(seen)]
+        return np.concatenate(ranges)
+
+    def _gather(self, ids: np.ndarray, fixed: np.ndarray, petals, stamens, fly: np.ndarray | None,
+                curves, turn: np.ndarray) -> np.ndarray:
+        a, b, c = np.searchsorted(ids, (self.fixed, self.petal_end, self.bouquet))
+        parts = [fixed[ids[:a]] @ turn, petals(ids[a:b] - self.fixed, curves, turn),
+                 stamens(ids[b:c] - self.petal_end, curves, turn)]
+        if fly is not None:
+            parts.append(fly[ids[c:] - self.bouquet])
+        return np.concatenate(parts).astype(np.float32)
+
+    def _spread(self, work, *arrays: np.ndarray) -> tuple[np.ndarray, ...]:
+        workers = min(WORKERS, len(arrays[0]) // POINTS_PER_WORKER)
+        if workers < 2:
+            return work(*arrays)
+        parts = zip(*(np.array_split(a, workers) for a in arrays))
+        return tuple(np.concatenate(c) for c in zip(*self.pool.map(lambda part: work(*part), parts)))
+
+    def _project(self, pos: np.ndarray, zoom: float, pan: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        depth = CAMERA_DISTANCE - pos[:, 2]
+        scale = self.focal * zoom / depth
+        return self.cx + scale * (pos[:, 0] - pan[0]), self.cy - scale * (pos[:, 1] - pan[1]), depth
+
+    def render(self, phase: float, t: float):
+        seconds = (t - 1.0) * INTRO_SECONDS if t < 1 else phase * LOOP_SECONDS / TAU
+        yaw = phase + CLOSEUP_SLOWDOWN * math.sin(phase) + math.radians(START_ANGLE)
+        tilt = math.radians(CAMERA_TILT)
+        cy, sy, cx, sx = math.cos(yaw), math.sin(yaw), math.cos(tilt), math.sin(tilt)
+        view = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+        turn = (view @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])).T.astype(np.float32)
+        close = self.closeness(phase, t)
+        zoom = CLOSEUP_ZOOM ** close
+        shift = (1.0 - 1.0 / zoom) / (1.0 - 1.0 / CLOSEUP_ZOOM)
+        hero = self.hero @ turn
+        pan = np.array([0.0, -CENTER_HEIGHT]) * (1.0 - shift) + hero[:2] * shift
+        bloom = self.bloom(phase, t)
+        curves = self.lilies.curves(bloom)
+
+        ids = self._select(turn, zoom, pan, t < 1)
+        age = self.intro.age(t) if t < 1 else None
+        if age is not None:
+            ids = ids[age[ids] >= 0]
+        fly_pos = fly_nrm = None
+        if self.butterfly:
+            fly_pos, fly_nrm = (a @ view.T for a in self.butterfly.pose(seconds))
+            ids = np.concatenate([ids, np.arange(self.bouquet, len(self.color))])
+        lilies = self.lilies
+
+        def place(part: np.ndarray):
+            pos = self._gather(part, self.pos, lilies.petal_positions, lilies.stamen_positions, fly_pos, curves, turn)
+            screen_x, screen_y, depth = self._project(pos, zoom, pan)
+            col = np.floor(screen_x / self.cell_w).astype(np.int64)
+            row = np.floor(screen_y / self.cell_h).astype(np.int64)
+            shown = np.flatnonzero((col >= 0) & (col < self.cols) & (row >= 0) & (row < self.rows))
+            return part[shown], pos[shown], row[shown] * self.cols + col[shown], depth[shown]
+
+        def light(part: np.ndarray, pos: np.ndarray):
+            nrm = self._gather(part, self.nrm, lilies.petal_normals, lilies.stamen_normals, fly_nrm, curves, turn)
+            return self._shade(part, pos, nrm)
+
+        ids, pos, cell, d = self._spread(place, ids)
+        total = self.rows * self.cols
+        near = np.full(total, np.inf, np.float32)
+        np.minimum.at(near, cell, d)
+        front = d <= near[cell] + 0.040 / math.sqrt(zoom)
+        ids, pos, cell, d = ids[front], pos[front], cell[front], d[front]
+        shade, glint = self._spread(light, ids, pos)
+        if age is not None:
+            fresh = np.zeros(len(ids))
+            part = ids < self.bouquet
+            fresh[part] = np.exp(-age[ids[part]] / INTRO_GLOW)
+            shade = mix(shade, rgb((255, 244, 248)), 0.7 * fresh)
+        count = np.maximum(np.bincount(cell, minlength=total), 1)
+        color = np.stack([np.bincount(cell, shade[:, k], minlength=total) / count for k in range(3)], axis=1)
+        sparkle = np.zeros(total)
+        np.maximum.at(sparkle, cell[glint > 0.2], glint[glint > 0.2])
+        material = np.zeros(total, np.int64)
+        first = d == near[cell]
+        material[cell[first]] = self.material[ids[first]]
+        material[sparkle > 0.45] = DEW_M
+        shape = (self.rows, self.cols)
+        color = color.reshape(*shape, 3) * self._contact(near.reshape(shape))[..., None] * BRIGHTNESS
+        color = mix(color, rgb((255, 255, 255)), np.minimum(sparkle, 1.0).reshape(shape))
+        material = material.reshape(shape)
+        self._close_gaps(near.reshape(shape), color, material)
+        height = (np.arange(self.rows) + 0.5) / self.rows
+        color *= (1.0 - 0.92 * close * smoothstep(0.76, 0.93, height))[:, None, None]
+
+        dots = None
+        if age is not None:
+            fly, progress = self.intro.flying(t)
+            order = np.argsort(self.intro.pick[fly])
+            fly, progress = fly[order], progress[order]
+            pick = self.intro.pick[fly]
+            target = self._gather(pick, self.pos, lilies.petal_positions, lilies.stamen_positions, None, curves, turn)
+            tint = self.color[pick]
+            peak = np.maximum(tint.max(axis=1, keepdims=True), 1.0)
+            target = np.stack(self._project(target, zoom, pan)[:2], axis=1)
+            dots = fly, progress, target, tint * np.maximum(1.0, 185.0 / peak)
+        return np.clip(color, 0, 255), material, math.degrees(yaw), float(bloom.mean()), dots
+
+    def _shade(self, ids: np.ndarray, pos: np.ndarray, nrm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        view = normalize(np.array([0.0, 0.0, CAMERA_DISTANCE], np.float32) - pos)
+        facing = np.einsum("ij,ij->i", nrm, view)
+        nrm = nrm * np.where(facing < 0, -1.0, 1.0)[:, None]
+        key = nrm @ KEY_LIGHT
+        diffuse = np.maximum((key + 0.35) / 1.35, 0.0)
+        rim = np.maximum(nrm @ RIM_LIGHT, 0.0) * (1.0 - np.abs(facing)) ** 2
+        mirror = np.maximum(np.einsum("ij,ij->i", nrm, normalize(KEY_LIGHT + view)), 0.0)
+        material = self.material[ids]
+        shine = np.array([0, 0.13, 0.25, 0.04, 0.12, 0.10, 0.38, 0.30, 0.20])[material]
+        ambient = np.array([0, 0.50, 0.54, 0.46, 0.38, 0.60, 0.58, 0.66, 0.62])[material]
+        light = ambient + (1.10 - ambient) * diffuse + 0.30 * rim
+        color = self.color[ids] * light[:, None]
+        petal = (material == LILY_M) | (material == DEW_M)
+        shadow = np.clip(1.05 - light[petal], 0.0, 0.5) * 2.0
+        color[petal] *= 1.0 + shadow[:, None] * (rgb(PETAL_SHADOW) / 255.0 - 1.0)
+        color += (255.0 * shine * mirror ** 24)[:, None]
+        glint = np.where(material == DEW_M, smoothstep(0.90, 0.985, mirror), 0.0)
+        return color, glint
+
+    def _close_gaps(self, near: np.ndarray, color: np.ndarray, material: np.ndarray) -> None:
+        near = np.where(np.isfinite(near), near, 99.0)
+        for _ in range(2):
+            for axis in (1, 0):
+                before, after = np.roll(near, 1, axis), np.roll(near, -1, axis)
+                gap = (near > np.maximum(before, after) + 0.09) & (np.abs(before - after) < 0.16)
+                gap &= np.maximum(before, after) < 99.0
+                rows, cols = np.nonzero(gap)
+                dr, dc = (0, 1) if axis else (1, 0)
+                after_row, after_col = (rows + dr) % self.rows, (cols + dc) % self.cols
+                color[rows, cols] = 0.5 * (color[rows - dr, cols - dc] + color[after_row, after_col])
+                material[rows, cols] = material[rows - dr, cols - dc]
+                near[rows, cols] = np.maximum(before, after)[rows, cols]
+
+    def _contact(self, near: np.ndarray) -> np.ndarray:
+        filled = np.where(np.isfinite(near), near, 99.0)
+        padded = np.pad(filled, 1, constant_values=99.0)
+        closest = np.minimum.reduce([padded[:-2, 1:-1], padded[2:, 1:-1], padded[1:-1, :-2], padded[1:-1, 2:]])
+        return 1.0 - OUTLINE * smoothstep(0.10, 0.50, filled - closest)
+
+
+def load_font(size: int, bold: bool = False) -> pygame.font.Font:
+    return pygame.font.Font(pygame.font.match_font(FONT_NAMES, bold=bold), size)
+
+
+class Painter:
+    def __init__(self, width: int, height: int):
+        self.k = width / WIDTH
+        self.size = (width, height)
+        self.canvas = pygame.Surface(self.size, 0, 32)
+        size = max(8, round(CHAR_SIZE * self.k))
+        font = load_font(size, BOLD)
+        self.cell_w = font.size("0")[0]
+        self.cell_h = max(1, round(size * LINE_HEIGHT))
+        self.hud_font = load_font(max(11, round(HUD_SIZE * self.k)))
+        self.scene = Scene(width, height, self.cell_w, self.cell_h)
+        self.grid_size = (self.scene.cols * self.cell_w, self.scene.rows * self.cell_h)
+        self.mask = pygame.Surface(self.grid_size, 0, 32)
+        self._build_atlas(font)
+
+    def _build_atlas(self, font: pygame.font.Font) -> None:
+        chars = sorted(set("".join(t for group in TOKENS for t in group)))
+        self.blank = chars.index(" ")
+        self.atlas = np.zeros((len(chars), self.cell_w, self.cell_h), np.uint32)
+        for i, ch in enumerate(chars):
+            cell = pygame.Surface((self.cell_w, self.cell_h), 0, 32)
+            glyph = font.render(ch, True, (255, 255, 255))
+            cell.blit(glyph, (0, (self.cell_h - glyph.get_height()) // 2))
+            ink = pygame.surfarray.array3d(cell)[:, :, 0] / 255.0
+            gray = np.rint(255 * (CELL_FILL + (1 - CELL_FILL) * ink)).astype(np.uint32)
+            self.atlas[i] = gray * 0x010101
+        flat = [t for group in TOKENS for t in group]
+        self.token_len = np.array([len(t) for t in flat])
+        self.tokens = np.zeros((len(flat), max(self.token_len)), np.int64)
+        for i, text in enumerate(flat):
+            self.tokens[i, :len(text)] = [chars.index(c) for c in text]
+
+    def draw(self, seconds: float) -> pygame.Surface:
+        phase = TAU * ((seconds - INTRO_SECONDS) / LOOP_SECONDS % 1.0)
+        t = seconds / INTRO_SECONDS if INTRO_SECONDS > 0 else 1.0
+        color, material, angle, bloom, dots = self.scene.render(phase, t)
+        rows, cols = np.indices(material.shape)
+        light = color @ np.array([0.30, 0.59, 0.11])
+        token = material * 3 + (light > 52).astype(int) + (light > 118)
+        char = self.tokens[token, (cols + 5 * rows) % self.token_len[token]]
+        char[light < 6] = self.blank
+
+        pixels = self.atlas[char.T].transpose(0, 2, 1, 3).reshape(self.grid_size)
+        pygame.surfarray.blit_array(self.mask, pixels)
+        tint = pygame.surfarray.make_surface(color.astype(np.uint8).transpose(1, 0, 2))
+        tint = pygame.transform.scale(tint, self.grid_size).convert(self.mask)
+        self.mask.blit(tint, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
+        self.canvas.fill(BACKGROUND)
+        self.canvas.blit(self.mask, (0, 0), special_flags=pygame.BLEND_RGB_MAX)
+        if dots is not None:
+            self.scene.intro.draw(self.canvas, *dots)
+        self._draw_hud(angle, bloom, int((char != self.blank).sum()))
+        return self.canvas
+
+    def _draw_hud(self, angle: float, bloom: float, letters: int) -> None:
+        font, margin = self.hud_font, round(HUD_MARGIN * self.k)
+        line = round(font.get_linesize() * 1.25)
+        lines = ((USERNAME, HUD_COLOR),
+                 (f"rotation {angle % 360:06.2f}°   bloom {bloom:4.0%}", HUD_DIM),
+                 (f"letters {letters:,}", HUD_DIM))
+        top = self.size[1] - margin - line * len(lines)
+        for i, (s, color) in enumerate(lines):
+            self.canvas.blit(font.render(s, True, color), (margin, top + i * line))
+
+
+class Exporter:
+    MODES = {
+        "lossless": ("libx264rgb", "rgb24", ["-qp", "0", "-preset", "veryfast"]),
+        "social": ("libx264", "yuv420p",
+                   ["-crf", "14", "-preset", "medium", "-movflags", "+faststart"]),
+    }
+
+    def __init__(self, mode: str):
+        import imageio.v2 as imageio
+        codec, pixfmt, params = self.MODES[mode]
+        self.total = round((INTRO_SECONDS + LOOP_SECONDS) * FPS)
+        self.index = 0
+        script = Path(__file__).resolve()
+        suffix = "" if mode == "social" else f"_{mode}"
+        folder = script.parent / VIDEO_FOLDER
+        folder.mkdir(exist_ok=True)
+        self.path = folder / f"{script.stem}{suffix}.mp4"
+        self.temp = self.path.with_suffix(".part.mp4")
+        self.writer = imageio.get_writer(str(self.temp), fps=FPS, codec=codec, quality=None,
+                                         pixelformat=pixfmt, macro_block_size=2,
+                                         ffmpeg_params=params)
+
+    def step(self, painter: Painter) -> bool:
+        canvas = painter.draw(self.index / FPS)
+        self.writer.append_data(pygame.surfarray.array3d(canvas).swapaxes(0, 1).copy())
+        self.index += 1
+        if self.index < self.total:
+            return False
+        self.writer.close()
+        self.temp.replace(self.path)
+        return True
+
+    def cancel(self) -> None:
+        self.writer.close()
+        self.temp.unlink(missing_ok=True)
+
+
+def start_export(mode: str) -> Exporter | None:
+    try:
+        return Exporter(mode)
+    except ImportError:
+        print('Video kaydı için: py -m pip install "imageio[ffmpeg]"')
+    except (OSError, RuntimeError) as err:
+        print(f"Kayıt başlatılamadı: {err}")
+    return None
+
+
+def open_window(width: int, height: int) -> pygame.Surface:
+    desk_w, desk_h = pygame.display.get_desktop_sizes()[0]
+    fit = min(1.0, desk_w * 0.95 / width, desk_h * 0.88 / height)
+    return pygame.display.set_mode((round(width * fit), round(height * fit)), pygame.RESIZABLE)
+
+
+def fit_size(window: pygame.Surface, width: int, height: int) -> tuple[int, int]:
+    w, h = window.get_size()
+    fit = min(w / width, h / height)
+    return max(160, round(width * fit)), max(284, round(height * fit))
+
+
+def present(window: pygame.Surface, canvas: pygame.Surface, size: tuple[int, int]) -> None:
+    if canvas.get_size() != size:
+        canvas = pygame.transform.smoothscale(canvas, size)
+    w, h = window.get_size()
+    window.fill(BACKGROUND)
+    window.blit(canvas, ((w - size[0]) // 2, (h - size[1]) // 2))
+    pygame.display.flip()
+
+
+def run_interactive(width: int, height: int) -> None:
+    window = open_window(width, height)
+    title = Path(__file__).name
+    pygame.display.set_caption(title)
+    painter = Painter(*fit_size(window, width, height))
+    export_painter: Painter | None = None
     clock = pygame.time.Clock()
-    buf = np.zeros((W, H, 3), np.uint8)
-    t = 0.0
-    paused = False
+    seconds, paused = 0.0, False
+    exporter: Exporter | None = None
+    clock.tick()
 
     while True:
-        dt = clock.tick(FPS) / 1000.0
-        for ev in pygame.event.get():
-            if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE):
-                pygame.quit()
+        for event in pygame.event.get():
+            escape = event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
+            if event.type == pygame.QUIT or (escape and exporter is None):
+                if exporter:
+                    exporter.cancel()
                 return
-            if ev.type == pygame.KEYDOWN:
-                if ev.key == pygame.K_r:
-                    t = 0.0
-                elif ev.key == pygame.K_SPACE:
+            if event.type != pygame.KEYDOWN:
+                continue
+            if escape:
+                exporter.cancel()
+                exporter = None
+                pygame.display.set_caption(f"{title} - kayıt iptal edildi")
+            elif exporter is None:
+                if event.key == pygame.K_SPACE:
                     paused = not paused
-                elif ev.key == pygame.K_s:
-                    pygame.image.save(screen, "bouquet_screenshot.png")
-                    print("Saved bouquet_screenshot.png")
+                elif event.key == pygame.K_r:
+                    seconds = 0.0
+                elif event.key == pygame.K_s:
+                    exporter = start_export("social" if event.mod & pygame.KMOD_SHIFT else "lossless")
+                    if exporter is None:
+                        pygame.display.set_caption(f"{title} - kayıt başlatılamadı (terminale bakın)")
 
+        size = fit_size(window, width, height)
+        if exporter:
+            export_painter = export_painter or Painter(width, height)
+            done = exporter.step(export_painter)
+            pygame.display.set_caption(f"{title} - kayıt {exporter.index}/{exporter.total}")
+            if done:
+                print(f"Kaydedildi: {exporter.path}")
+                pygame.display.set_caption(f"{title} - kaydedildi: {exporter.path.name}")
+                exporter = None
+            present(window, export_painter.canvas, size)
+            clock.tick()
+            continue
+
+        dt = min(clock.tick(FPS) / 1000.0, 0.1)
         if not paused:
-            t += dt
-            if LOOP_AT and t > LOOP_AT:
-                t = 0.0
+            seconds += dt
+        if painter.size != size:
+            painter = Painter(*size)
+        started = time.perf_counter()
+        canvas = painter.draw(seconds)
+        painter.scene.adapt(time.perf_counter() - started)
+        present(window, canvas, size)
 
-        render(t, buf)
-        pygame.surfarray.blit_array(screen, buf)
-        glow(screen)
-        pygame.display.flip()
+
+def run_export(width: int, height: int, mode: str) -> None:
+    pygame.display.set_mode((1, 1), pygame.HIDDEN)
+    exporter = start_export(mode)
+    if exporter is None:
+        raise SystemExit(1)
+    try:
+        painter = Painter(width, height)
+        while not exporter.step(painter):
+            print(f"\rkare {exporter.index}/{exporter.total}", end="", flush=True)
+    except BaseException:
+        exporter.cancel()
+        raise
+    print(f"\nKaydedildi: {exporter.path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Dönen lilyum buketi ve mavi kelebek")
+    parser.add_argument("--scale", type=float, default=VIDEO_SCALE, help="tuval ölçeği (2 = 4K)")
+    parser.add_argument("--export", choices=tuple(Exporter.MODES), help="tam döngüyü kaydet ve çık")
+    args = parser.parse_args()
+    if not 0.2 <= args.scale <= 4.0:
+        parser.error("--scale 0.2 ile 4 arasında olmalı")
+    width, height = (2 * round(v * args.scale / 2) for v in (WIDTH, HEIGHT))
+
+    os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
+    pygame.init()
+    try:
+        if args.export:
+            run_export(width, height, args.export)
+        else:
+            run_interactive(width, height)
+    finally:
+        pygame.quit()
+
 
 if __name__ == "__main__":
     main()
